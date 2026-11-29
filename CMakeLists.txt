@@ -15,7 +15,8 @@ file(GLOB_RECURSE ENGINE_SOURCES CONFIGURE_DEPENDS
 
 add_executable(MetalPhysicsEngine main.cpp ${ENGINE_SOURCES}
         src/templates/Engine.hpp
-        src/render/render.hpp)
+        src/render/render.hpp
+        src/physics/physics.hpp)
 target_compile_features(MetalPhysicsEngine PRIVATE cxx_std_23)
 set_target_properties(MetalPhysicsEngine PROPERTIES OBJCXX_STANDARD 17)
 target_include_directories(MetalPhysicsEngine PRIVATE "${PROJECT_SOURCE_DIR}/src")

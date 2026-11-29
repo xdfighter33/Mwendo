@@ -22,11 +22,56 @@ Notation: `x` position, `v` velocity, `p` predicted position, `w = 1/m` inverse 
 
 ---
 
+### Current implementation — 2026-11-29
+
+Implemented:
+
+- Per-body GPU position, predicted-position, previous-position, inverse-mass,
+  velocity, and render-to-particle buffers. Initial velocity is zero; pinned
+  particles retain their positions during prediction.
+- Persistent contact storage in one buffer with aligned SoA regions and an
+  atomic count; capacity is one contact per particle for one horizontal plane.
+- GPU kernels to reset the count, generate ground contacts from predicted
+  positions, and project penetrating particles above the plane. Ground height
+  and particle radius are configurable through `setGroundPlane` (defaults:
+  height `-1.2`, radius `0.05`, matching the demo room floor).
+- Separate integration/contact/distance argument tables, a shared residency set,
+  compute barriers between ground-contact stages, and completion-based release
+  of frame resources.
+- CPU distance-constraint generation from unique triangle edges, mapped from
+  render indices to particles, with rest lengths from initial world positions.
+- A generic `MakeSoALayout` helper and initial distance buffer upload/binding code.
+- An isolated GPU ground-contact test for full capacity, pinned particles,
+  unchanged horizontal coordinates, and count reset between steps.
+
+Still unfinished; do not treat the distance solver as working:
+
+- `PhysicsWorld` requests a `DistanceConstraint` kernel that has not been added.
+  Full application startup therefore fails even though compilation succeeds.
+- `MakeSoALayout` aligns offsets but does not yet advance `bytes` by each array's
+  size. Restore `result.bytes += count * sizes[i]` before using its allocations.
+- Distance upload code copies arrays twice, then replaces the populated buffer
+  with another allocation. Keep one allocation and one copy per array, check
+  allocation success, and use `sizeof(float)` for rest lengths.
+- Distance bindings still use the single-constraint offsets `0`, `16`, and `32`.
+  Replace these with layout-derived offsets for the actual constraint count.
+- The distance dispatch handles one entry per iteration. Processing the complete
+  mesh-edge list and handling shared-particle writes remain to be implemented.
+- Ground projection currently runs once before the distance loop. Both belong in
+  the same solver loop, with barriers and contact refresh after corrections.
+- Prediction uses position Verlet and assumes a fixed timestep; the engine
+  currently supplies frame delta time. Gravity is also still multiplied by
+  inverse mass. Velocity reconstruction, damping, friction, and restitution
+  remain unfinished.
+
+The PBD milestone and general constraint tasks below remain open. Ground-plane
+contact detection is narrower than the ray-cast collision task in C1.
+
 ### Phase A — Setup (Algorithm 1, line 1)
 
-- [ ] **A1. Particle state** — §3.1
+- [x] **A1. Particle state** — §3.1
   `xᵢ = xᵢ⁰`, `vᵢ = vᵢ⁰`, `wᵢ = 1/mᵢ`
-- [ ] **A2. Attachments** — §3.6
+- [x] **A2. Attachments** — §3.6
   Pin a particle by setting `wᵢ = 0` (infinite mass, never moves)
 
 ### Phase B — Predict (lines 4–6) *"guess"*
@@ -60,7 +105,7 @@ Notation: `x` position, `v` velocity, `p` predicted position, `w = 1/m` inverse 
 
 - [ ] **D1. Velocity from positions** — line 12
   `vᵢ ← (pᵢ − xᵢ) / Δt`
-- [ ] **D2. Commit positions** — line 13
+- [x] **D2. Commit positions** — line 13
   `xᵢ ← pᵢ`
 - [ ] **D3. Friction & restitution** — line 14, §3.4
   `velocityUpdate(v₁…v_N)` for colliding particles
@@ -82,8 +127,8 @@ Notation: `x` position, `v` velocity, `p` predicted position, `w = 1/m` inverse 
 
 ### Phase F — Hook into Mwendo
 
-- [ ] **F1.** Call the PBD step from the engine's update loop
-- [ ] **F2.** Send `xᵢ` to the renderer each frame
+- [x] **F1.** Call the PBD step from the engine's update loop
+- [x] **F2.** Send `xᵢ` to the renderer each frame
 
 ### Phase G — Demos (paper §5)
 
