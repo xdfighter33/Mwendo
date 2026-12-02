@@ -23,48 +23,25 @@ PhysicsBody::PhysicsBody(id<MTLDevice> device,const MeshData& mesh, const Transf
     const NSUInteger capacity = mesh.particlePositions.size();
     const NSUInteger contactBytes = ContactLayout(capacity).bytes();
 
-    positionA_   = [device newBufferWithBytes:initial.position.data() length:positionBytes options:MTLResourceStorageModeShared];
-    positionB_   = [device newBufferWithBytes:initial.position.data() length:positionBytes options:MTLResourceStorageModeShared];
-    oldPosition_ = [device newBufferWithBytes:initial.old_position.data() length:positionBytes options:MTLResourceStorageModeShared];
+    positionA_    = [device newBufferWithBytes:initial.position.data() length:positionBytes options:MTLResourceStorageModeShared];
+    positionB_    = [device newBufferWithBytes:initial.position.data() length:positionBytes options:MTLResourceStorageModeShared];
+    oldPosition_  = [device newBufferWithBytes:initial.old_position.data() length:positionBytes options:MTLResourceStorageModeShared];
     velocity_     = [device newBufferWithBytes:initial.velocity.data() length:positionBytes options:MTLResourceStorageModeShared];
     inverseMass_     = [device newBufferWithBytes:initial.inverse_mass.data() length:initial.inverse_mass.size() * sizeof(float) options:MTLResourceStorageModeShared];
     renderToParticle_= [device newBufferWithBytes:mesh.renderToParticle.data()length:mesh.renderToParticle.size() * sizeof(uint32_t)options:MTLResourceStorageModeShared];
     ContactBuffer_ =   [device newBufferWithLength:contactBytes options:MTLResourceStorageModeShared];
 
-
     const auto distances = buildDistanceConstraints(mesh, initial.position);
     distanceConstraintCount_ = distances.particleA.size();
+    const auto layout = MakeSoALayout<uint32_t, uint32_t, float>(distanceConstraintCount_);
+    const auto count = static_cast<uint32_t>(distanceConstraintCount_);
+    DistanceBuffer_ = [device newBufferWithLength:layout.bytes + sizeof(count) options:MTLResourceStorageModeShared];
 
-    if(distanceConstraintCount_ > 0) {
-       const auto layout = MakeSoALayout<uint32_t,uint32_t, float>(
-           distanceConstraintCount_);
-
-
-      DistanceBuffer_ = [device newBufferWithLength:layout.bytes options:MTLResourceStorageModeShared];
-
-
-     std::memcpy(static_cast<char*>(DistanceBuffer_.contents) + layout.offsets[0],distances.particleA.data(),distanceConstraintCount_ * sizeof(uint32_t));
-     std::memcpy(static_cast<char*>(DistanceBuffer_.contents) + layout.offsets[1],distances.particleB.data(),distanceConstraintCount_ * sizeof(uint32_t));
-     std::memcpy(static_cast<char*>(DistanceBuffer_.contents) + layout.offsets[2],distances.restLength.data(),distanceConstraintCount_ * sizeof(float ));
-
-        auto* bytes = static_cast<char*>(DistanceBuffer_.contents);
-
-        auto ParticleAOffset = layout.offsets[0];
-        auto ParticleBOffset = layout.offsets[1];
-        auto RestLengthOffSet= layout.offsets[2];
-
-        std::memcpy(bytes + ParticleAOffset,distances.particleA.data(),distanceConstraintCount_ * sizeof(uint32_t));
-        std::memcpy(bytes + ParticleBOffset,distances.particleB.data(),distanceConstraintCount_ * sizeof(uint32_t));
-        std::memcpy(bytes + RestLengthOffSet,distances.restLength.data(),distanceConstraintCount_ * sizeof(uint32_t));
-
-        DistanceBuffer_ = [device newBufferWithLength:layout.bytes options:MTLResourceStorageModeShared];
-
-
-
-
-
-    }
-
+    auto* bytes = static_cast<char*>(DistanceBuffer_.contents);
+    std::memcpy(bytes + layout.offsets[0], distances.particleA.data(), count * sizeof(uint32_t));
+    std::memcpy(bytes + layout.offsets[1], distances.particleB.data(), count * sizeof(uint32_t));
+    std::memcpy(bytes + layout.offsets[2], distances.restLength.data(), count * sizeof(float));
+    std::memcpy(bytes + layout.bytes, &count, sizeof(count));
 
 }
 
@@ -189,9 +166,13 @@ void PhysicsWorld::encodeStep(id<MTL4CommandBuffer> command, float dt,
         [table setAddress:body.VelocityBuffer().gpuAddress atIndex:4];
         [encoder setComputePipelineState:integrationPipeline_];
         [encoder setArgumentTable:table];
+        // Integration Step -> throw barrier after this
         [encoder dispatchThreads:MTLSizeMake(count, 1, 1)
            threadsPerThreadgroup:MTLSizeMake(integrationPipeline_.threadExecutionWidth, 1, 1)];
 
+        [encoder barrierAfterEncoderStages:MTLStageDispatch
+                 beforeEncoderStages:MTLStageDispatch
+                 visibilityOptions:MTL4VisibilityOptionDevice];
         const ContactLayout layout(count);
         const uint64_t base = body.ContactBuffer().gpuAddress;
         [contactTable setAddress:body.predictedPositionBuffer().gpuAddress atIndex:0];
@@ -203,13 +184,6 @@ void PhysicsWorld::encodeStep(id<MTL4CommandBuffer> command, float dt,
         [contactTable setAddress:base + layout.planeOffset() atIndex:6];
         [contactTable setAddress:base + layout.radius() atIndex:7];
         [contactTable setAddress:base + layout.count() atIndex:8];
-        if(body.DistanceBuffer()) {
-            const uint64_t distanceBase = body.DistanceBuffer().gpuAddress;
-            [DistanceTable setAddress:body.predictedPositionBuffer().gpuAddress atIndex:0];
-            [DistanceTable setAddress:body.InverseMassBuffer().gpuAddress atIndex:1];
-
-
-        }
         [encoder setArgumentTable:contactTable];
         // Reset on the GPU each step, avoiding CPU writes to in-flight storage.
         [encoder setComputePipelineState:resetContactPipeline_];
@@ -224,38 +198,56 @@ void PhysicsWorld::encodeStep(id<MTL4CommandBuffer> command, float dt,
         [encoder barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                   visibilityOptions:MTL4VisibilityOptionDevice];
 
-        [encoder setComputePipelineState:contactPipeline_];
-        // Dispatch capacity; the shader ignores slots >= the GPU contact count.
-        [encoder dispatchThreads:MTLSizeMake(count, 1, 1)
-           threadsPerThreadgroup:MTLSizeMake(contactPipeline_.threadExecutionWidth, 1, 1)];
-
         if(body.DistanceBuffer()) {
+
+            const auto Distancelayout = MakeSoALayout<uint32_t,uint32_t,float>(body.distanceConstraintCount());
             uint64_t base1 = body.DistanceBuffer().gpuAddress;
 
             [DistanceTable setAddress:body.predictedPositionBuffer().gpuAddress atIndex:0];
             [DistanceTable setAddress:body.InverseMassBuffer().gpuAddress atIndex:1];
-            [DistanceTable setAddress:base1 atIndex:2];
-            [DistanceTable setAddress:base1 + 16 atIndex:3];
-            [DistanceTable setAddress:base1 + 32 atIndex:4];
 
-
+            [DistanceTable setAddress:base1 + Distancelayout.offsets[0] atIndex:2];
+            [DistanceTable setAddress:base1 + Distancelayout.offsets[1] atIndex:3];
+            [DistanceTable setAddress:base1 + Distancelayout.offsets[2] atIndex:4];
+            [DistanceTable setAddress:base1 + Distancelayout.bytes atIndex:5];
         }
 
-        const uint32_t solverIterations = 8;
-        for(uint32_t iterations = 0; iterations < solverIterations; iterations++) {
-            if(body.DistanceBuffer()) {
+            const uint32_t solverIterations = 8;
 
-               [encoder setComputePipelineState:DistanceConstraintPipeline_];
-               [encoder setArgumentTable:DistanceTable];
 
-                //Dispatch Threads
-                // Exactly one constraint for this initial example.
+
+            for(uint32_t iterations{0}; iterations < solverIterations; iterations++) {
+                 if (body.distanceConstraintCount() > 0 ) {
+                [encoder setComputePipelineState:DistanceConstraintPipeline_];
+                [encoder setArgumentTable:DistanceTable];
+                [encoder barrierAfterEncoderStages:MTLStageDispatch
+                         beforeEncoderStages:MTLStageDispatch
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+
                 [encoder dispatchThreads:MTLSizeMake(1, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                   threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                }
+
+                [encoder setComputePipelineState:contactPipeline_];
+                [encoder setArgumentTable:contactTable];
+                  [encoder barrierAfterEncoderStages:MTLStageDispatch
+                         beforeEncoderStages:MTLStageDispatch
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+                // Dispatch capacity; the shader ignores slots >= the GPU contact count.
+                [encoder dispatchThreads:MTLSizeMake(count, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(contactPipeline_.threadExecutionWidth, 1, 1)];
+
+
+
+
             }
-        }
+
+
+
+
         body.swapPositionBuffers();
     }
+
 
     [encoder barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageVertex
               visibilityOptions:MTL4VisibilityOptionDevice];

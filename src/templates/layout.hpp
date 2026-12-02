@@ -22,6 +22,7 @@ SoALayout<sizeof...(Types)> MakeSoALayout(std::size_t count, std::size_t aligmen
         const auto a = std::max(aligment, alignments[i]);
         result.bytes = ((result.bytes + a - 1) / a) * a;
         result.offsets[i] = result.bytes;
+        result.bytes += count * sizes[i];
     }
 
     return result;

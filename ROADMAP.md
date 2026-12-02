@@ -22,7 +22,7 @@ Notation: `x` position, `v` velocity, `p` predicted position, `w = 1/m` inverse 
 
 ---
 
-### Current implementation — 2026-11-29
+### Current implementation — 2026-12-02
 
 Implemented:
 
@@ -40,25 +40,19 @@ Implemented:
   of frame resources.
 - CPU distance-constraint generation from unique triangle edges, mapped from
   render indices to particles, with rest lengths from initial world positions.
-- A generic `MakeSoALayout` helper and initial distance buffer upload/binding code.
+- Distance endpoint indices, rest lengths, and edge count share one GPU buffer.
+  Upload and shader bindings use the same layout-derived offsets.
+- Each of eight solver iterations runs an in-place serial sweep over the body's
+  distance constraints, then projects its generated ground contacts. GPU
+  barriers make corrected positions visible to the following pass.
 - An isolated GPU ground-contact test for full capacity, pinned particles,
   unchanged horizontal coordinates, and count reset between steps.
 
-Still unfinished; do not treat the distance solver as working:
+Remaining work:
 
-- `PhysicsWorld` requests a `DistanceConstraint` kernel that has not been added.
-  Full application startup therefore fails even though compilation succeeds.
-- `MakeSoALayout` aligns offsets but does not yet advance `bytes` by each array's
-  size. Restore `result.bytes += count * sizes[i]` before using its allocations.
-- Distance upload code copies arrays twice, then replaces the populated buffer
-  with another allocation. Keep one allocation and one copy per array, check
-  allocation success, and use `sizeof(float)` for rest lengths.
-- Distance bindings still use the single-constraint offsets `0`, `16`, and `32`.
-  Replace these with layout-derived offsets for the actual constraint count.
-- The distance dispatch handles one entry per iteration. Processing the complete
-  mesh-edge list and handling shared-particle writes remain to be implemented.
-- Ground projection currently runs once before the distance loop. Both belong in
-  the same solver loop, with barriers and contact refresh after corrections.
+- Check distance-buffer allocation success before copying the constraint data.
+- Refresh ground contacts after distance corrections so particles that first
+  penetrate the plane during an iteration also get projected.
 - Prediction uses position Verlet and assumes a fixed timestep; the engine
   currently supplies frame delta time. Gravity is also still multiplied by
   inverse mass. Velocity reconstruction, damping, friction, and restitution
@@ -98,7 +92,7 @@ contact detection is narrower than the ray-cast collision task in C1.
   `Δpᵢ = −s · wᵢ · ∇_{pᵢ}C(p)`
 - [ ] **C4. Stiffness** — §3.3
   `k' = 1 − (1 − k)^(1/n_s)`  *(so stiffness doesn't depend on iteration count `n_s`)*
-- [ ] **C5. Gauss–Seidel solver loop** — lines 8–10
+- [x] **C5. Gauss–Seidel solver loop** — lines 8–10
   `loop solverIterations: projectConstraints(C₁…C_{M+M_coll}, p₁…p_N)`
 
 ### Phase D — Update (lines 11–14) *"derive velocity"*
@@ -114,7 +108,7 @@ contact detection is narrower than the ray-cast collision task in C1.
 
 ### Phase E — Constraint library (§3.3, §4)
 
-- [ ] **E1. Distance (stretch)** — §3.3, §4.1
+- [x] **E1. Distance (stretch)** — §3.3, §4.1
   `C(p₁,p₂) = |p₁ − p₂| − d`
   `Δp₁ = −(w₁/(w₁+w₂)) (|p₁−p₂| − d) (p₁−p₂)/|p₁−p₂|`
   `Δp₂ = +(w₂/(w₁+w₂)) (|p₁−p₂| − d) (p₁−p₂)/|p₁−p₂|`
