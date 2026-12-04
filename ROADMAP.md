@@ -22,11 +22,50 @@ Notation: `x` position, `v` velocity, `p` predicted position, `w = 1/m` inverse 
 
 ---
 
+### Current implementation — 2026-12-02
+
+Implemented:
+
+- Per-body GPU position, predicted-position, previous-position, inverse-mass,
+  velocity, and render-to-particle buffers. Initial velocity is zero; pinned
+  particles retain their positions during prediction.
+- Persistent contact storage in one buffer with aligned SoA regions and an
+  atomic count; capacity is one contact per particle for one horizontal plane.
+- GPU kernels to reset the count, generate ground contacts from predicted
+  positions, and project penetrating particles above the plane. Ground height
+  and particle radius are configurable through `setGroundPlane` (defaults:
+  height `-1.2`, radius `0.05`, matching the demo room floor).
+- Separate integration/contact/distance argument tables, a shared residency set,
+  compute barriers between ground-contact stages, and completion-based release
+  of frame resources.
+- CPU distance-constraint generation from unique triangle edges, mapped from
+  render indices to particles, with rest lengths from initial world positions.
+- Distance endpoint indices, rest lengths, and edge count share one GPU buffer.
+  Upload and shader bindings use the same layout-derived offsets.
+- Each of eight solver iterations runs an in-place serial sweep over the body's
+  distance constraints, then projects its generated ground contacts. GPU
+  barriers make corrected positions visible to the following pass.
+- An isolated GPU ground-contact test for full capacity, pinned particles,
+  unchanged horizontal coordinates, and count reset between steps.
+
+Remaining work:
+
+- Check distance-buffer allocation success before copying the constraint data.
+- Refresh ground contacts after distance corrections so particles that first
+  penetrate the plane during an iteration also get projected.
+- Prediction uses position Verlet and assumes a fixed timestep; the engine
+  currently supplies frame delta time. Gravity is also still multiplied by
+  inverse mass. Velocity reconstruction, damping, friction, and restitution
+  remain unfinished.
+
+The PBD milestone and general constraint tasks below remain open. Ground-plane
+contact detection is narrower than the ray-cast collision task in C1.
+
 ### Phase A — Setup (Algorithm 1, line 1)
 
-- [ ] **A1. Particle state** — §3.1
+- [x] **A1. Particle state** — §3.1
   `xᵢ = xᵢ⁰`, `vᵢ = vᵢ⁰`, `wᵢ = 1/mᵢ`
-- [ ] **A2. Attachments** — §3.6
+- [x] **A2. Attachments** — §3.6
   Pin a particle by setting `wᵢ = 0` (infinite mass, never moves)
 
 ### Phase B — Predict (lines 4–6) *"guess"*
@@ -53,14 +92,14 @@ Notation: `x` position, `v` velocity, `p` predicted position, `w = 1/m` inverse 
   `Δpᵢ = −s · wᵢ · ∇_{pᵢ}C(p)`
 - [ ] **C4. Stiffness** — §3.3
   `k' = 1 − (1 − k)^(1/n_s)`  *(so stiffness doesn't depend on iteration count `n_s`)*
-- [ ] **C5. Gauss–Seidel solver loop** — lines 8–10
+- [x] **C5. Gauss–Seidel solver loop** — lines 8–10
   `loop solverIterations: projectConstraints(C₁…C_{M+M_coll}, p₁…p_N)`
 
 ### Phase D — Update (lines 11–14) *"derive velocity"*
 
 - [ ] **D1. Velocity from positions** — line 12
   `vᵢ ← (pᵢ − xᵢ) / Δt`
-- [ ] **D2. Commit positions** — line 13
+- [x] **D2. Commit positions** — line 13
   `xᵢ ← pᵢ`
 - [ ] **D3. Friction & restitution** — line 14, §3.4
   `velocityUpdate(v₁…v_N)` for colliding particles
@@ -69,7 +108,7 @@ Notation: `x` position, `v` velocity, `p` predicted position, `w = 1/m` inverse 
 
 ### Phase E — Constraint library (§3.3, §4)
 
-- [ ] **E1. Distance (stretch)** — §3.3, §4.1
+- [x] **E1. Distance (stretch)** — §3.3, §4.1
   `C(p₁,p₂) = |p₁ − p₂| − d`
   `Δp₁ = −(w₁/(w₁+w₂)) (|p₁−p₂| − d) (p₁−p₂)/|p₁−p₂|`
   `Δp₂ = +(w₂/(w₁+w₂)) (|p₁−p₂| − d) (p₁−p₂)/|p₁−p₂|`
@@ -82,8 +121,8 @@ Notation: `x` position, `v` velocity, `p` predicted position, `w = 1/m` inverse 
 
 ### Phase F — Hook into Mwendo
 
-- [ ] **F1.** Call the PBD step from the engine's update loop
-- [ ] **F2.** Send `xᵢ` to the renderer each frame
+- [x] **F1.** Call the PBD step from the engine's update loop
+- [x] **F2.** Send `xᵢ` to the renderer each frame
 
 ### Phase G — Demos (paper §5)
 
