@@ -4,7 +4,6 @@ vertex CubeVertexOut physicsVertex(
     const device float3 *positions [[buffer(0)]],
     const device uint *renderToParticle [[buffer(1)]],
     constant CubeUniforms &uniforms [[buffer(2)]],
-    constant uint &material [[buffer(3)]],
     uint vertexID [[vertex_id]])
 {
     uint first = (vertexID / 3) * 3;
@@ -18,6 +17,20 @@ vertex CubeVertexOut physicsVertex(
     out.position = uniforms.viewProjection * float4(world, 1.0);
     out.normal = normalize(cross(b - a, c - a));
     out.worldPosition = world;
-    out.material = material;
+    return out;
+}
+
+vertex CubeVertexOut smoothPhysicsVertex(
+    const device float3 *positions [[buffer(0)]],
+    const device uint *renderToParticle [[buffer(1)]],
+    constant CubeUniforms &uniforms [[buffer(2)]],
+    const device float3 *particleNormals [[buffer(3)]],
+    uint vertexID [[vertex_id]])
+{
+    uint particle = renderToParticle[vertexID];
+    CubeVertexOut out;
+    out.worldPosition = positions[particle];
+    out.position = uniforms.viewProjection * float4(out.worldPosition, 1.0f);
+    out.normal = particleNormals[particle];
     return out;
 }

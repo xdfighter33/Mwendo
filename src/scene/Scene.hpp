@@ -65,7 +65,7 @@ struct Scene {
         Transform cube;
         cube.position = {0, 0, -3};
         cube.rotation = {-0.35f, 0.55f, 0};
-        scene.objects.push_back({"cube.obj", {cube}});
+        scene.objects.push_back({"sphere.obj", {cube}});
         scene.objects.push_back({"room.obj", {Transform{}}, 1, 0.0f});
         return scene;
     }

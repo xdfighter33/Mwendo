@@ -21,6 +21,12 @@ target_compile_features(MetalPhysicsEngine PRIVATE cxx_std_23)
 set_target_properties(MetalPhysicsEngine PROPERTIES OBJCXX_STANDARD 17)
 target_include_directories(MetalPhysicsEngine PRIVATE "${PROJECT_SOURCE_DIR}/src")
 
+option(METAL_GPU_PROFILE "Report GPU execution time for each frame" OFF)
+if(METAL_GPU_PROFILE)
+    target_compile_definitions(MetalPhysicsEngine PRIVATE METAL_GPU_PROFILE=1)
+    set_target_properties(MetalPhysicsEngine PROPERTIES XCODE_GENERATE_SCHEME ON)
+endif()
+
 find_library(METAL_FRAMEWORK Metal REQUIRED)
 find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
 find_library(QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
@@ -35,14 +41,14 @@ target_link_libraries(MetalPhysicsEngine PRIVATE
 )
 
 # Keep models beside the executable so loaders can use assets/models.
-add_custom_target(StageModels ALL
+add_custom_target(StageModels
     COMMAND "${CMAKE_COMMAND}" -E rm -rf "$<TARGET_FILE_DIR:MetalPhysicsEngine>/assets/models"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
         "${PROJECT_SOURCE_DIR}/src/models"
         "$<TARGET_FILE_DIR:MetalPhysicsEngine>/assets/models"
-    DEPENDS MetalPhysicsEngine
     VERBATIM
 )
+add_dependencies(MetalPhysicsEngine StageModels)
 
 # Compile every Metal source into one library beside the executable.
 file(GLOB_RECURSE METAL_SOURCES CONFIGURE_DEPENDS
@@ -110,3 +116,4 @@ include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
+

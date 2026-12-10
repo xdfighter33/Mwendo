@@ -17,6 +17,5 @@ struct CubeVertexOut {
     float4 position [[position]];
     float3 normal;
     float3 worldPosition;
-    uint material [[flat]];
 };
 #endif

@@ -10,7 +10,7 @@ class PhysicsWorld;
 // Window/input callbacks and render encoding. Engine owns frame submission.
 class render {
 public:
-    using FrameCallback = std::function<void(MTKView *, simd_float3, float)>;
+    using FrameCallback = std::function<void(MTKView *, simd_float3, float, bool)>;
     render(id<MTLDevice> device, id<MTLLibrary> library);
     ~render();
     render(const render&) = delete;

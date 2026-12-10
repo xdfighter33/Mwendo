@@ -9,6 +9,10 @@
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc < 2 || argv[1] == NULL) {
+            std::cerr << "Usage: " << argv[0] << " <path-to-metallib>\n";
+            return 1;
+        }
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return 77;
         NSError *error = nil;
@@ -97,3 +101,4 @@ int main(int argc, char **argv) {
         std::cout << "Ground contact GPU checks passed\n";
     }
 }
+

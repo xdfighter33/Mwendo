@@ -22,7 +22,7 @@ Notation: `x` position, `v` velocity, `p` predicted position, `w = 1/m` inverse 
 
 ---
 
-### Current implementation — 2026-12-02
+### Current implementation — 2026-12-10
 
 Implemented:
 
@@ -43,20 +43,20 @@ Implemented:
 - Distance endpoint indices, rest lengths, and edge count share one GPU buffer.
   Upload and shader bindings use the same layout-derived offsets.
 - Each of eight solver iterations runs an in-place serial sweep over the body's
-  distance constraints, then projects its generated ground contacts. GPU
+  distance and dihedral bending constraints, then projects its generated ground contacts. GPU
   barriers make corrected positions visible to the following pass.
 - An isolated GPU ground-contact test for full capacity, pinned particles,
   unchanged horizontal coordinates, and count reset between steps.
+- GPU prediction integrates gravity into velocity. After all projections, a GPU pass reconstructs velocity from the solved displacement.
+- Bending uses a rest angle per mesh hinge and converts step stiffness to per-iteration stiffness.
+- The sphere uses GPU-computed smooth normals. The room and sphere have separate fragment shaders. The Xcode profiling preset reports GPU frame time.
 
 Remaining work:
 
 - Check distance-buffer allocation success before copying the constraint data.
 - Refresh ground contacts after distance corrections so particles that first
   penetrate the plane during an iteration also get projected.
-- Prediction uses position Verlet and assumes a fixed timestep; the engine
-  currently supplies frame delta time. Gravity is also still multiplied by
-  inverse mass. Velocity reconstruction, damping, friction, and restitution
-  remain unfinished.
+- Add damping, friction and restitution.
 
 The PBD milestone and general constraint tasks below remain open. Ground-plane
 contact detection is narrower than the ray-cast collision task in C1.
@@ -70,14 +70,14 @@ contact detection is narrower than the ray-cast collision task in C1.
 
 ### Phase B — Predict (lines 4–6) *"guess"*
 
-- [ ] **B1. External forces** — line 4
+- [ ] **B1. External forces** — line 4 (gravity implemented; general force input outstanding)
   `vᵢ ← vᵢ + Δt · wᵢ · f_ext(xᵢ)`
 - [ ] **B2. Damping** — line 5, §3.5
   `x_cm = Σ xᵢmᵢ / Σ mᵢ`, `v_cm = Σ vᵢmᵢ / Σ mᵢ`
   `L = Σ rᵢ × (mᵢvᵢ)`, `I = Σ r̃ᵢ r̃ᵢᵀ mᵢ`, `ω = I⁻¹L`
   `Δvᵢ = v_cm + ω × rᵢ − vᵢ`, `vᵢ ← vᵢ + k_damping · Δvᵢ`
   *(damps wobble without slowing rigid motion)*
-- [ ] **B3. Predict positions** — line 6
+- [x] **B3. Predict positions** — line 6
   `pᵢ ← xᵢ + Δt · vᵢ`
 
 ### Phase C — Correct (lines 7–10) *"fix the guess"*
@@ -90,14 +90,14 @@ contact detection is narrower than the ray-cast collision task in C1.
 - [ ] **C3. General projection** — §3.3
   `s = C(p) / Σⱼ wⱼ |∇_{pⱼ}C(p)|²`
   `Δpᵢ = −s · wᵢ · ∇_{pᵢ}C(p)`
-- [ ] **C4. Stiffness** — §3.3
+- [x] **C4. Stiffness (bending)** — §3.3
   `k' = 1 − (1 − k)^(1/n_s)`  *(so stiffness doesn't depend on iteration count `n_s`)*
 - [x] **C5. Gauss–Seidel solver loop** — lines 8–10
   `loop solverIterations: projectConstraints(C₁…C_{M+M_coll}, p₁…p_N)`
 
 ### Phase D — Update (lines 11–14) *"derive velocity"*
 
-- [ ] **D1. Velocity from positions** — line 12
+- [x] **D1. Velocity from positions** — line 12
   `vᵢ ← (pᵢ − xᵢ) / Δt`
 - [x] **D2. Commit positions** — line 13
   `xᵢ ← pᵢ`
@@ -112,7 +112,7 @@ contact detection is narrower than the ray-cast collision task in C1.
   `C(p₁,p₂) = |p₁ − p₂| − d`
   `Δp₁ = −(w₁/(w₁+w₂)) (|p₁−p₂| − d) (p₁−p₂)/|p₁−p₂|`
   `Δp₂ = +(w₂/(w₁+w₂)) (|p₁−p₂| − d) (p₁−p₂)/|p₁−p₂|`
-- [ ] **E2. Bending** — §4.1
+- [x] **E2. Bending** — §4.1
   `C(p₁,p₂,p₃,p₄) = acos(n₁ · n₂) − φ₀`
 - [ ] **E3. Self-collision** — §4.3
   `C(q,p₁,p₂,p₃) = (q − p₁) · n − h`

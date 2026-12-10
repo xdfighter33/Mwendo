@@ -55,7 +55,7 @@ int Engine::run() {
                 renderer.addMesh(mesh, object.material, std::move(bodyIds));
             }
             CFTimeInterval lastFrame = CACurrentMediaTime();
-            int result = renderer.run([&](MTKView *view, simd_float3 movement, float scroll) {
+            int result = renderer.run([&](MTKView *view, simd_float3 movement, float scroll, bool resetRequested) {
                 @autoreleasepool {
                     CFTimeInterval now = CACurrentMediaTime();
                     float dt = static_cast<float>(std::min(now - lastFrame, 0.05));
@@ -63,6 +63,10 @@ int Engine::run() {
                     if (simd_length_squared(movement) > 0)
                         scene.camera.position += simd_normalize(movement) * (3.0f * dt);
                     scene.camera.position.z -= scroll;
+                    if (resetRequested) {
+                        gpu.drain();
+                        physics.reset();
+                    }
                     id<CAMetalDrawable> drawable = view.currentDrawable;
                     MTLRenderPassDescriptor *pass = view.currentRenderPassDescriptor;
                     if (!drawable || !pass || view.drawableSize.height == 0) return;
@@ -79,7 +83,7 @@ int Engine::run() {
                     [command beginCommandBufferWithAllocator:allocator];
 
                     // Encode simulation here before rendering when its kernels are ready.
-                    physics.encodeStep(command,dt,options);
+                    if (!resetRequested) physics.encodeStep(command, dt, options);
                     renderer.encodeDraw(command, view, physics, scene.camera, drawable, pass, options);
 
                     [command endCommandBuffer];
@@ -88,6 +92,12 @@ int Engine::run() {
                     dispatch_group_enter(pending);
                     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
                         if (feedback.error) NSLog(@"Metal 4 command failed: %@", feedback.error);
+#if METAL_GPU_PROFILE
+                        const CFTimeInterval start = feedback.GPUStartTime;
+                        const CFTimeInterval end = feedback.GPUEndTime;
+                        if (!feedback.error && start > 0 && end >= start)
+                            NSLog(@"GPU frame %.3f ms", (end - start) * 1000.0);
+#endif
                         [allocator release]; [command release];
                         dispatch_group_leave(pending);
                     }];

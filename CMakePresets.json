@@ -1,0 +1,24 @@
+{
+  "version": 2,
+  "configurePresets": [
+    {
+      "name": "xcode-gpu-profile",
+      "displayName": "Xcode GPU profiler",
+      "generator": "Xcode",
+      "binaryDir": "${sourceDir}/cmake-build-xcode-gpu-profile",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Release",
+        "METAL_GPU_PROFILE": "ON",
+        "BUILD_TESTING": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "xcode-gpu-profile",
+      "configurePreset": "xcode-gpu-profile",
+      "configuration": "Release",
+      "targets": ["MetalPhysicsEngine"]
+    }
+  ]
+}

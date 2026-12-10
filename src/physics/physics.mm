@@ -31,6 +31,8 @@ PhysicsBody::PhysicsBody(id<MTLDevice> device,const MeshData& mesh, const Transf
     renderToParticle_= [device newBufferWithBytes:mesh.renderToParticle.data()length:mesh.renderToParticle.size() * sizeof(uint32_t)options:MTLResourceStorageModeShared];
     ContactBuffer_ =   [device newBufferWithLength:contactBytes options:MTLResourceStorageModeShared];
 
+
+    //Distance Buffer setup
     const auto distances = buildDistanceConstraints(mesh, initial.position);
     distanceConstraintCount_ = distances.particleA.size();
     const auto layout = MakeSoALayout<uint32_t, uint32_t, float>(distanceConstraintCount_);
@@ -43,6 +45,39 @@ PhysicsBody::PhysicsBody(id<MTLDevice> device,const MeshData& mesh, const Transf
     std::memcpy(bytes + layout.offsets[2], distances.restLength.data(), count * sizeof(float));
     std::memcpy(bytes + layout.bytes, &count, sizeof(count));
 
+
+
+    // Bending buffer setup
+    const auto bending = buildBendingConstraints(mesh, initial.position);
+    const auto bendingCount = static_cast<uint32_t>(bending.particleA.size());
+    BendingConstraintCount_ = bendingCount;
+    const auto bendingLayout = MakeSoALayout<uint32_t, uint32_t, uint32_t, uint32_t, float, float>(bendingCount);
+    BendingBuffer_ = [device newBufferWithLength:bendingLayout.bytes + sizeof(bendingCount)
+                                         options:MTLResourceStorageModeShared];
+    auto* bendingBytes = static_cast<char*>(BendingBuffer_.contents);
+    if (bendingCount) {
+        std::memcpy(bendingBytes + bendingLayout.offsets[0], bending.particleA.data(), bendingCount * sizeof(uint32_t));
+        std::memcpy(bendingBytes + bendingLayout.offsets[1], bending.particleB.data(), bendingCount * sizeof(uint32_t));
+        std::memcpy(bendingBytes + bendingLayout.offsets[2], bending.particleC.data(), bendingCount * sizeof(uint32_t));
+        std::memcpy(bendingBytes + bendingLayout.offsets[3], bending.particleD.data(), bendingCount * sizeof(uint32_t));
+        std::memcpy(bendingBytes + bendingLayout.offsets[4], bending.stiffness.data(), bendingCount * sizeof(float));
+        std::memcpy(bendingBytes + bendingLayout.offsets[5], bending.restAngle.data(), bendingCount * sizeof(float));
+    }
+    std::memcpy(bendingBytes + bendingLayout.bytes, &bendingCount, sizeof(bendingCount));
+    initialPositions_ = std::move(initial.position);
+}
+
+void PhysicsBody::reset() {
+    const size_t bytes = initialPositions_.size() * sizeof(simd_float3);
+    if (bytes == 0) return;
+    std::memcpy(positionA_.contents, initialPositions_.data(), bytes);
+    std::memcpy(positionB_.contents, initialPositions_.data(), bytes);
+    std::memcpy(oldPosition_.contents, initialPositions_.data(), bytes);
+    std::memset(velocity_.contents, 0, bytes);
+}
+
+void PhysicsWorld::reset() {
+    for (PhysicsBody& body : bodies_) body.reset();
 }
 
 size_t PhysicsWorld::addBody(const MeshData& mesh,
@@ -74,16 +109,20 @@ PhysicsWorld::PhysicsWorld(id<MTLDevice> device, id<MTLLibrary> library)
     : device_(device) {
     try {
         integrationPipeline_ = makePipeline(device, library, @"integrateParticles");
+        reconstructionPipeline_ = makePipeline(device, library, @"reconstructVelocity");
         resetContactPipeline_ = makePipeline(device, library, @"resetContactCount");
         detectionPipeline_ = makePipeline(device, library, @"generateGroundContacts");
         contactPipeline_ = makePipeline(device, library, @"solveContacts");
         DistanceConstraintPipeline_ = makePipeline(device,library,@"DistanceConstraint");
+        BendingConstraintPipeline_ = makePipeline(device,library,@"BendingConstraint");
     } catch (...) {
         [integrationPipeline_ release];
+        [reconstructionPipeline_ release];
         [resetContactPipeline_ release];
         [detectionPipeline_ release];
         [contactPipeline_ release];
         [DistanceConstraintPipeline_ release];
+        [BendingConstraintPipeline_ release];
         throw;
     }
 }
@@ -100,6 +139,9 @@ void PhysicsWorld::encodeStep(id<MTL4CommandBuffer> command, float dt,
     if (!completion)
         throw std::invalid_argument("Physics encoding requires submission completion options");
 
+
+    if (!(dt > 0.0f) || !std::isfinite(dt)) return;
+
     MTL4ArgumentTableDescriptor *descriptor = [MTL4ArgumentTableDescriptor new];
     descriptor.maxBufferBindCount = 6;
     id<MTL4ArgumentTable> table = [device_ newArgumentTableWithDescriptor:descriptor error:nil];
@@ -107,6 +149,10 @@ void PhysicsWorld::encodeStep(id<MTL4CommandBuffer> command, float dt,
     id<MTL4ArgumentTable> contactTable = [device_ newArgumentTableWithDescriptor:descriptor error:nil];
     descriptor.maxBufferBindCount = 6;
     id<MTL4ArgumentTable> DistanceTable = [device_ newArgumentTableWithDescriptor:descriptor error:nil];
+    descriptor.maxBufferBindCount = 9;
+    id<MTL4ArgumentTable> BendingTable = [device_ newArgumentTableWithDescriptor:descriptor error:nil];
+
+
     [descriptor release];
 
     MTLResidencySetDescriptor *residencyDescriptor = [MTLResidencySetDescriptor new];
@@ -117,13 +163,14 @@ void PhysicsWorld::encodeStep(id<MTL4CommandBuffer> command, float dt,
     const simd_float2 ground = {groundHeight_, particleRadius_};
     id<MTLBuffer> groundParameters = [device_ newBufferWithBytes:&ground length:sizeof(ground)
                                                        options:MTLResourceStorageModeShared];
-    if (!table || !contactTable || !residency || !timestep || !groundParameters || !DistanceTable) {
+    if (!table || !contactTable || !residency || !timestep || !groundParameters || !DistanceTable || !BendingTable) {
         [table release];
         [contactTable release];
         [residency release];
         [timestep release];
         [groundParameters release];
         [DistanceTable release];
+        [BendingTable release];
         throw std::runtime_error("Could not create physics frame resources");
     }
     [completion addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
@@ -133,6 +180,7 @@ void PhysicsWorld::encodeStep(id<MTL4CommandBuffer> command, float dt,
         [timestep release];
         [groundParameters release];
         [DistanceTable release];
+        [BendingTable release];
     }];
     [residency addAllocation:timestep];
     [residency addAllocation:groundParameters];
@@ -145,6 +193,8 @@ void PhysicsWorld::encodeStep(id<MTL4CommandBuffer> command, float dt,
         [residency addAllocation:body.ContactBuffer()];
         if(body.DistanceBuffer())
             [residency addAllocation:body.DistanceBuffer()];
+        if (body.BendingBuffer())
+            [residency addAllocation:body.BendingBuffer()];
     }
     [residency commit];
     [command useResidencySet:residency];
@@ -211,11 +261,21 @@ void PhysicsWorld::encodeStep(id<MTL4CommandBuffer> command, float dt,
             [DistanceTable setAddress:base1 + Distancelayout.offsets[2] atIndex:4];
             [DistanceTable setAddress:base1 + Distancelayout.bytes atIndex:5];
         }
+        if(body.BendingBuffer()) {
+            const auto bendingLayout = MakeSoALayout<uint32_t, uint32_t, uint32_t, uint32_t, float, float>(body.bendingConstraintCount());
+            const uint64_t bendingBase = body.BendingBuffer().gpuAddress;
 
-            const uint32_t solverIterations = 8;
+            [BendingTable setAddress:body.predictedPositionBuffer().gpuAddress atIndex:0];
+            [BendingTable setAddress:body.InverseMassBuffer().gpuAddress atIndex:1];
+            // Packed arrays: particle A, B, C, D, stiffness, rest angle.
+            for (NSUInteger i = 0; i < bendingLayout.offsets.size(); ++i) {
+                [BendingTable setAddress:bendingBase + bendingLayout.offsets[i] atIndex:2 + i];
+            }
+            [BendingTable setAddress:bendingBase + bendingLayout.bytes atIndex:8];
+        }
 
-
-
+        //Gaus seideil Loop (Will change to jacobian)
+         // const uint32_t solverIterations = 8;
             for(uint32_t iterations{0}; iterations < solverIterations; iterations++) {
                  if (body.distanceConstraintCount() > 0 ) {
                 [encoder setComputePipelineState:DistanceConstraintPipeline_];
@@ -228,6 +288,17 @@ void PhysicsWorld::encodeStep(id<MTL4CommandBuffer> command, float dt,
                    threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
                 }
 
+                if(body.bendingConstraintCount() > 0 ) {
+                    [encoder setComputePipelineState:BendingConstraintPipeline_];
+                    [encoder setArgumentTable:BendingTable];
+                    [encoder barrierAfterEncoderStages:MTLStageDispatch
+                             beforeEncoderStages:MTLStageDispatch
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+                    [encoder dispatchThreads:MTLSizeMake(1, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                }
+
+
                 [encoder setComputePipelineState:contactPipeline_];
                 [encoder setArgumentTable:contactTable];
                   [encoder barrierAfterEncoderStages:MTLStageDispatch
@@ -236,14 +307,15 @@ void PhysicsWorld::encodeStep(id<MTL4CommandBuffer> command, float dt,
                 // Dispatch capacity; the shader ignores slots >= the GPU contact count.
                 [encoder dispatchThreads:MTLSizeMake(count, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(contactPipeline_.threadExecutionWidth, 1, 1)];
-
-
-
-
             }
 
-
-
+        // Read the final constraint corrections before swapping the start and solved buffers.
+        [encoder barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+        [encoder setComputePipelineState:reconstructionPipeline_];
+        [encoder setArgumentTable:table];
+        [encoder dispatchThreads:MTLSizeMake(count, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(reconstructionPipeline_.threadExecutionWidth, 1, 1)];
 
         body.swapPositionBuffers();
     }
@@ -256,10 +328,12 @@ void PhysicsWorld::encodeStep(id<MTL4CommandBuffer> command, float dt,
 
 PhysicsWorld::~PhysicsWorld() {
     [integrationPipeline_ release];
+    [reconstructionPipeline_ release];
     [resetContactPipeline_ release];
     [detectionPipeline_ release];
     [contactPipeline_ release];
     [DistanceConstraintPipeline_ release];
+    [BendingConstraintPipeline_ release];
 }
 
 PhysicsBody::~PhysicsBody() {
@@ -271,4 +345,5 @@ PhysicsBody::~PhysicsBody() {
     [velocity_ release];
     [ContactBuffer_ release];
     [DistanceBuffer_ release];
+    [BendingBuffer_ release];
 }

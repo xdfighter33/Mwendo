@@ -8,6 +8,7 @@
     BOOL _keys[4]; // W, A, S, D
     float _scrollMovement;
 }
+@property(nonatomic) BOOL resetRequested;
 - (simd_float3)movement;
 - (float)takeScrollMovement;
 - (void)clearKeys;
@@ -20,6 +21,9 @@
     NSString *key = event.charactersIgnoringModifiers.lowercaseString;
     if (key.length != 1) { [super keyDown:event]; return; }
     switch ([key characterAtIndex:0]) {
+        case 'r':
+            if (!event.isARepeat) self.resetRequested = YES;
+            break;
         case 'w': _keys[0] = YES; break;
         case 'a': _keys[1] = YES; break;
         case 's': _keys[2] = YES; break;
@@ -63,7 +67,8 @@
 - (void)drawInMTKView:(MTKView *)view {
     CameraView *input = (CameraView *)view;
     if (!view.window.isKeyWindow) [input clearKeys];
-    callback(view, [input movement], [input takeScrollMovement]);
+    callback(view, [input movement], [input takeScrollMovement], input.resetRequested);
+    input.resetRequested = NO;
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { return YES; }
 @end
@@ -71,7 +76,10 @@
 namespace {
 struct DrawMesh {
     id<MTLBuffer> indices;
-    id<MTLBuffer> material;
+    id<MTLRenderPipelineState> pipeline;
+    id<MTLBuffer> offsets;
+    id<MTLBuffer> neighbors;
+    std::vector<id<MTLBuffer>> normals;
     NSUInteger indexCount;
     std::vector<size_t> bodyIds;
 };
@@ -86,7 +94,9 @@ struct render::Impl {
     NSWindow *window;
     CameraView *view;
     FrameDelegate *delegate;
-    id<MTLRenderPipelineState> pipeline;
+    id<MTLComputePipelineState> normalPipeline;
+    id<MTLRenderPipelineState> spherePipeline;
+    id<MTLRenderPipelineState> roomPipeline;
     id<MTLDepthStencilState> depthState;
     std::vector<DrawMesh> meshes;
 };
@@ -110,20 +120,29 @@ render::render(id<MTLDevice> device, id<MTLLibrary> library) : impl_(new Impl{})
 
     NSError *error = nil;
     MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
-    descriptor.vertexFunction = [library newFunctionWithName:@"physicsVertex"];
-    descriptor.fragmentFunction = [library newFunctionWithName:@"cubeFragment"];
+    id<MTLFunction> normalFunction = [library newFunctionWithName:@"computeParticleNormals"];
+    impl_->normalPipeline = [device newComputePipelineStateWithFunction:normalFunction error:&error];
+    [normalFunction release];
     descriptor.colorAttachments[0].pixelFormat = impl_->view.colorPixelFormat;
     descriptor.depthAttachmentPixelFormat = impl_->view.depthStencilPixelFormat;
-    impl_->pipeline = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
-    [descriptor.vertexFunction release];
-    [descriptor.fragmentFunction release];
+    auto makePipeline = [&](NSString *vertexName, NSString *fragmentName) {
+        id<MTLFunction> vertex = [library newFunctionWithName:vertexName];
+        descriptor.vertexFunction = vertex;
+        [vertex release];
+        id<MTLFunction> fragment = [library newFunctionWithName:fragmentName];
+        descriptor.fragmentFunction = fragment;
+        [fragment release];
+        return [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+    };
+    impl_->spherePipeline = makePipeline(@"smoothPhysicsVertex", @"sphereFragment");
+    impl_->roomPipeline = makePipeline(@"physicsVertex", @"roomFragment");
     [descriptor release];
     MTLDepthStencilDescriptor *depth = [MTLDepthStencilDescriptor new];
     depth.depthCompareFunction = MTLCompareFunctionLess;
     depth.depthWriteEnabled = YES;
     impl_->depthState = [device newDepthStencilStateWithDescriptor:depth];
     [depth release];
-    if (!impl_->pipeline || !impl_->depthState)
+    if (!impl_->normalPipeline || !impl_->spherePipeline || !impl_->roomPipeline || !impl_->depthState)
         throw std::runtime_error(error.localizedDescription.UTF8String ?: "Render setup failed");
 }
 
@@ -132,9 +151,13 @@ render::~render() {
     NSApp.delegate = nil;
     for (const DrawMesh& mesh : impl_->meshes) {
         [mesh.indices release];
-        [mesh.material release];
+        [mesh.offsets release];
+        [mesh.neighbors release];
+        for (auto normals : mesh.normals) [normals release];
     }
-    [impl_->pipeline release];
+    [impl_->normalPipeline release];
+    [impl_->spherePipeline release];
+    [impl_->roomPipeline release];
     [impl_->depthState release];
     [impl_->delegate release];
     [impl_->window release];
@@ -147,10 +170,41 @@ void render::addMesh(const MeshData& mesh, uint32_t material, std::vector<size_t
     draw.bodyIds = std::move(bodyIds);
     draw.indexCount = mesh.indices.size();
     draw.indices = [impl_->device newBufferWithBytes:mesh.indices.data() length:mesh.indices.size() * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-    draw.material = [impl_->device newBufferWithBytes:&material length:sizeof(material) options:MTLResourceStorageModeShared];
-    if (!draw.indices || !draw.material) {
-        [draw.indices release]; [draw.material release];
+    draw.pipeline = material == 1 ? impl_->roomPipeline : impl_->spherePipeline;
+    if (!draw.indices) {
         throw std::runtime_error("Could not create render buffers");
+    }
+    if (material != 1) {
+        std::vector<std::vector<simd_uint2>> incident(mesh.particlePositions.size());
+        for (size_t t = 0; t < mesh.indices.size(); t += 3) {
+            uint32_t a = mesh.renderToParticle.at(mesh.indices.at(t));
+            uint32_t b = mesh.renderToParticle.at(mesh.indices.at(t + 1));
+            uint32_t c = mesh.renderToParticle.at(mesh.indices.at(t + 2));
+            incident.at(a).push_back(simd_uint2{b, c});
+            incident.at(b).push_back(simd_uint2{c, a});
+            incident.at(c).push_back(simd_uint2{a, b});
+        }
+        std::vector<uint32_t> offsets{0};
+        std::vector<simd_uint2> neighbors;
+        for (const auto& faces : incident) {
+            neighbors.insert(neighbors.end(), faces.begin(), faces.end());
+            offsets.push_back(static_cast<uint32_t>(neighbors.size()));
+        }
+        draw.offsets = [impl_->device newBufferWithBytes:offsets.data() length:offsets.size() * sizeof(uint32_t)
+                                                  options:MTLResourceStorageModeShared];
+        draw.neighbors = [impl_->device newBufferWithBytes:neighbors.data() length:neighbors.size() * sizeof(simd_uint2)
+                                                    options:MTLResourceStorageModeShared];
+        for (size_t i = 0; i < draw.bodyIds.size(); ++i) {
+            auto normals = [impl_->device newBufferWithLength:incident.size() * sizeof(simd_float3)
+                                                       options:MTLResourceStorageModePrivate];
+            if (!normals) break;
+            draw.normals.push_back(normals);
+        }
+        if (!draw.offsets || !draw.neighbors || draw.normals.size() != draw.bodyIds.size()) {
+            [draw.indices release]; [draw.offsets release]; [draw.neighbors release];
+            for (auto normals : draw.normals) [normals release];
+            throw std::runtime_error("Could not create particle normal buffers");
+        }
     }
     impl_->meshes.push_back(std::move(draw));
 }
@@ -182,7 +236,11 @@ void render::encodeDraw(id<MTL4CommandBuffer> command, MTKView *view,
     [residency addAllocation:view.depthStencilTexture];
     for (const DrawMesh& mesh : impl_->meshes) {
         [residency addAllocation:mesh.indices];
-        [residency addAllocation:mesh.material];
+        if (mesh.offsets) {
+            [residency addAllocation:mesh.offsets];
+            [residency addAllocation:mesh.neighbors];
+            for (auto normals : mesh.normals) [residency addAllocation:normals];
+        }
         for (size_t id : mesh.bodyIds) {
             const PhysicsBody& body = physics.body(id);
             [residency addAllocation:body.positionBuffer()];
@@ -191,20 +249,41 @@ void render::encodeDraw(id<MTL4CommandBuffer> command, MTKView *view,
     }
     [residency commit];
     [command useResidencySet:residency];
+    id<MTL4ComputeCommandEncoder> compute = [command computeCommandEncoder];
+    [compute barrierAfterQueueStages:MTLStageDispatch | MTLStageVertex beforeStages:MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    [compute setComputePipelineState:impl_->normalPipeline];
+    [compute setArgumentTable:table];
+    for (const DrawMesh& mesh : impl_->meshes) {
+        if (mesh.normals.empty()) continue;
+        [table setAddress:mesh.offsets.gpuAddress atIndex:1];
+        [table setAddress:mesh.neighbors.gpuAddress atIndex:2];
+        for (size_t i = 0; i < mesh.bodyIds.size(); ++i) {
+            const auto& body = physics.body(mesh.bodyIds[i]);
+            [table setAddress:body.positionBuffer().gpuAddress atIndex:0];
+            [table setAddress:mesh.normals[i].gpuAddress atIndex:3];
+            [compute dispatchThreads:MTLSizeMake(body.particleCount(), 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(impl_->normalPipeline.threadExecutionWidth, 1, 1)];
+        }
+    }
+    [compute barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageVertex
+              visibilityOptions:MTL4VisibilityOptionDevice];
+    [compute endEncoding];
+
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
     pass.colorAttachments[0] = viewPass.colorAttachments[0];
     pass.depthAttachment = viewPass.depthAttachment;
     id<MTL4RenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
     [pass release];
     if (!encoder) return;
-    [encoder setRenderPipelineState:impl_->pipeline];
     [encoder setDepthStencilState:impl_->depthState];
     [table setAddress:cameraBuffer.gpuAddress atIndex:2];
     [encoder setArgumentTable:table atStages:MTLRenderStageVertex | MTLRenderStageFragment];
     for (const DrawMesh& mesh : impl_->meshes) {
-        [table setAddress:mesh.material.gpuAddress atIndex:3];
-        for (size_t id : mesh.bodyIds) {
-            const PhysicsBody& body = physics.body(id);
+        [encoder setRenderPipelineState:mesh.pipeline];
+        for (size_t i = 0; i < mesh.bodyIds.size(); ++i) {
+            const PhysicsBody& body = physics.body(mesh.bodyIds[i]);
+            if (!mesh.normals.empty()) [table setAddress:mesh.normals[i].gpuAddress atIndex:3];
             [table setAddress:body.positionBuffer().gpuAddress atIndex:0];
             [table setAddress:body.renderToParticleBuffer().gpuAddress atIndex:1];
             [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:mesh.indexCount indexType:MTLIndexTypeUInt32 indexBuffer:mesh.indices.gpuAddress indexBufferLength:mesh.indexCount * sizeof(uint32_t)];
